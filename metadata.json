@@ -1,0 +1,6 @@
+{
+  "name": "GitPush",
+  "description": "Alat Android untuk mengunggah file dan folder ke repository GitHub terdaftar dengan antarmuka bersih dan mudah digunakan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">GitPush</string>
+    <string name="nav_upload">Unggah</string>
+    <string name="nav_repos">Repository</string>
+    <string name="nav_history">Riwayat</string>
+    <string name="pick_files">Pilih File</string>
+    <string name="pick_folder">Pilih Folder</string>
+    <string name="push_to_github">Unggah ke GitHub</string>
+    <string name="connect_github_token">Hubungkan Token GitHub</string>
+</resources>
