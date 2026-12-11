@@ -1391,7 +1391,7 @@ fun HowToUseDialog(onDismiss: () -> Unit) {
           style = MaterialTheme.typography.bodySmall,
         )
         Text(
-          text = "3. Pilih File, Folder, atau Buat File\nDi tab Unggah, ketuk Pilih File, Pilih Folder, atau Buat File Teks. Setelah file masuk antrean, ketuk tombol hijau Unggah ke GitHub di bagian bawah.",
+          text = "3. Pilih File, Folder, ZIP, atau Buat File\nDi tab Unggah, ketuk Pilih File, Pilih Folder, Ekstrak ZIP, atau File Teks. Arsip .zip akan diekstrak otomatis isinya, lalu ketuk Unggah ke GitHub di bagian bawah.",
           style = MaterialTheme.typography.bodySmall,
         )
       }

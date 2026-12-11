@@ -85,6 +85,7 @@ data class GitPushUiState(
   val commitMessage: String = "",
   val stagedFiles: List<StagedFileItem> = emptyList(),
   val skipHiddenFiles: Boolean = true,
+  val includeSourceFolderName: Boolean = false,
   val isScanningFiles: Boolean = false,
   val uploadProgress: UploadProgressState = UploadProgressState.Idle,
   val uploadHistory: List<UploadHistoryEntity> = emptyList(),
@@ -101,6 +102,9 @@ data class GitPushUiState(
 
   val includedTotalBytes: Long
     get() = stagedFiles.filter { it.isIncluded }.sumOf { it.sizeBytes }
+
+  val hasPickedFolders: Boolean
+    get() = stagedFiles.any { it.fromFolder && !it.sourceFolderName.isNullOrBlank() }
 }
 
 private data class WorkspaceDraftState(
@@ -111,6 +115,7 @@ private data class WorkspaceDraftState(
   val targetFolderPrefix: String = "",
   val commitMessage: String = "",
   val stagedFiles: List<StagedFileItem> = emptyList(),
+  val includeSourceFolderName: Boolean = false,
   val isScanningFiles: Boolean = false,
   val isPreparingUpload: Boolean = false,
   val lastQueuedTotalFiles: Int = 0,
@@ -187,6 +192,7 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
       commitMessage = draft.commitMessage,
       stagedFiles = draft.stagedFiles,
       skipHiddenFiles = persisted.skipHidden,
+      includeSourceFolderName = draft.includeSourceFolderName,
       isScanningFiles = draft.isScanningFiles,
       uploadProgress = uploadProgress,
       uploadHistory = history,
@@ -344,6 +350,10 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
     }
   }
 
+  fun toggleIncludeSourceFolderName(include: Boolean) {
+    draftState.update { it.copy(includeSourceFolderName = include) }
+  }
+
   fun selectRepoWithFolder(repo: RegisteredRepoEntity, folderPath: String) {
     viewModelScope.launch {
       repository.selectRepo(repo.id)
@@ -376,8 +386,11 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
       }
       result.onSuccess { scanned ->
         draftState.update { state ->
-          val existingPaths = state.stagedFiles.map { it.relativePath }.toHashSet()
-          val uniqueNew = scanned.filterNot { it.relativePath in existingPaths }
+          val includeRoot = state.includeSourceFolderName
+          val existingPaths = state.stagedFiles
+            .map { it.effectiveRelativePath(includeRoot) }
+            .toHashSet()
+          val uniqueNew = scanned.filterNot { it.effectiveRelativePath(includeRoot) in existingPaths }
           state.copy(
             isScanningFiles = false,
             stagedFiles = state.stagedFiles + uniqueNew,
@@ -409,15 +422,18 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
       }
       result.onSuccess { scanned ->
         draftState.update { state ->
-          val existingPaths = state.stagedFiles.map { it.relativePath }.toHashSet()
-          val uniqueNew = scanned.filterNot { it.relativePath in existingPaths }
+          val includeRoot = state.includeSourceFolderName
+          val existingPaths = state.stagedFiles
+            .map { it.effectiveRelativePath(includeRoot) }
+            .toHashSet()
+          val uniqueNew = scanned.filterNot { it.effectiveRelativePath(includeRoot) in existingPaths }
           state.copy(
             isScanningFiles = false,
             stagedFiles = state.stagedFiles + uniqueNew,
             snackbarMessage = if (scanned.isEmpty()) {
               "Folder kosong atau semua file tersembunyi dilewati."
             } else {
-              "${uniqueNew.size} file dari folder berhasil dipindai."
+              "${uniqueNew.size} file & subfolder siap diunggah."
             },
           )
         }
@@ -426,6 +442,53 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
           it.copy(
             isScanningFiles = false,
             snackbarMessage = err.message ?: "Gagal membaca folder yang dipilih.",
+          )
+        }
+      }
+    }
+  }
+
+  fun onZipPicked(zipUri: Uri?) {
+    if (zipUri == null) return
+    val skipHidden = uiState.value.skipHiddenFiles
+    viewModelScope.launch {
+      draftState.update { it.copy(isScanningFiles = true) }
+      val result = runCatching {
+        SafFileScanner.extractZipArchive(getApplication(), zipUri, skipHidden)
+      }
+      result.onSuccess { extracted ->
+        val skippedDuplicates = mutableListOf<StagedFileItem>()
+        draftState.update { state ->
+          val includeRoot = state.includeSourceFolderName
+          val existingPaths = state.stagedFiles
+            .map { it.effectiveRelativePath(includeRoot) }
+            .toHashSet()
+          val uniqueNew = mutableListOf<StagedFileItem>()
+          for (item in extracted) {
+            if (item.effectiveRelativePath(includeRoot) in existingPaths) {
+              skippedDuplicates += item
+            } else {
+              uniqueNew += item
+            }
+          }
+          state.copy(
+            isScanningFiles = false,
+            stagedFiles = state.stagedFiles + uniqueNew,
+            snackbarMessage = if (uniqueNew.isEmpty()) {
+              "Semua file dari ZIP sudah ada di antrean."
+            } else {
+              "ZIP berhasil diekstrak: ${uniqueNew.size} file siap diunggah."
+            },
+          )
+        }
+        if (skippedDuplicates.isNotEmpty()) {
+          SafFileScanner.cleanupStagedCacheFiles(getApplication(), skippedDuplicates)
+        }
+      }.onFailure { err ->
+        draftState.update {
+          it.copy(
+            isScanningFiles = false,
+            snackbarMessage = err.message ?: "Gagal mengekstrak file ZIP yang dipilih.",
           )
         }
       }
@@ -476,13 +539,20 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
   }
 
   fun removeStagedFile(fileId: String) {
+    var removedItem: StagedFileItem? = null
     draftState.update { state ->
+      removedItem = state.stagedFiles.firstOrNull { it.id == fileId }
       state.copy(stagedFiles = state.stagedFiles.filterNot { it.id == fileId })
+    }
+    removedItem?.let {
+      SafFileScanner.cleanupStagedCacheFiles(getApplication(), listOf(it))
     }
   }
 
   fun clearStagedFiles() {
+    val oldItems = draftState.value.stagedFiles
     draftState.update { it.copy(stagedFiles = emptyList(), commitMessage = "") }
+    SafFileScanner.cleanupStagedCacheFiles(getApplication(), oldItems)
   }
 
   fun startUpload() {
@@ -516,6 +586,7 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
         targetFolderPrefix = state.targetFolderPrefix,
         commitMessage = state.commitMessage,
         stagedFiles = state.stagedFiles,
+        includeSourceFolderName = state.includeSourceFolderName,
       )
 
       jobResult.onSuccess { jobId ->

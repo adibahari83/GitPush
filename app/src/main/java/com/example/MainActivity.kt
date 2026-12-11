@@ -136,6 +136,11 @@ fun GitPushApp(viewModel: GitPushViewModel = viewModel()) {
     onResult = { treeUri -> viewModel.onFolderPicked(treeUri) },
   )
 
+  val pickZipLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument(),
+    onResult = { zipUri -> viewModel.onZipPicked(zipUri) },
+  )
+
   fun launchFilePicker() {
     runCatching {
       pickFilesLauncher.launch(arrayOf("*/*"))
@@ -150,6 +155,22 @@ fun GitPushApp(viewModel: GitPushViewModel = viewModel()) {
       }.onFailure {
         viewModel.showSnackbar("Pemilih file sistem tidak tersedia. Gunakan tombol Buat File Teks / Kode.")
       }
+    }
+  }
+
+  fun launchZipPicker() {
+    runCatching {
+      pickZipLauncher.launch(
+        arrayOf(
+          "application/zip",
+          "application/x-zip-compressed",
+          "application/x-zip",
+          "application/octet-stream",
+          "*/*",
+        )
+      )
+    }.onFailure {
+      viewModel.showSnackbar("Pemilih arsip ZIP tidak tersedia di perangkat ini.")
     }
   }
 
@@ -178,7 +199,7 @@ fun GitPushApp(viewModel: GitPushViewModel = viewModel()) {
     runCatching {
       pickFolderLauncher.launch(null)
     }.onFailure {
-      viewModel.showSnackbar("Pemilih folder sistem tidak tersedia di perangkat ini. Gunakan Pilih File atau Buat File Teks.")
+      viewModel.showSnackbar("Pemilih folder sistem tidak tersedia di perangkat ini. Gunakan Pilih File, Ekstrak ZIP, atau Buat File Teks.")
     }
   }
 
@@ -404,10 +425,12 @@ fun GitPushApp(viewModel: GitPushViewModel = viewModel()) {
               onRefreshBranches = viewModel::refreshBranchesForRepo,
               onPickFiles = ::launchFilePicker,
               onPickFolder = ::launchFolderPicker,
+              onPickZip = ::launchZipPicker,
               onCreateInlineFile = { showCreateInlineFileSheet = true },
               onTargetFolderChange = viewModel::updateTargetFolderPrefix,
               onCommitMessageChange = viewModel::updateCommitMessage,
               onToggleSkipHidden = viewModel::toggleSkipHiddenFiles,
+              onToggleIncludeSourceFolderName = viewModel::toggleIncludeSourceFolderName,
               onToggleFileIncluded = viewModel::toggleFileIncluded,
               onRemoveStagedFile = viewModel::removeStagedFile,
               onClearStagedFiles = viewModel::clearStagedFiles,

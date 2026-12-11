@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
@@ -90,10 +91,12 @@ fun UploadScreen(
   onRefreshBranches: (RegisteredRepoEntity) -> Unit,
   onPickFiles: () -> Unit,
   onPickFolder: () -> Unit,
+  onPickZip: () -> Unit,
   onCreateInlineFile: () -> Unit,
   onTargetFolderChange: (String) -> Unit,
   onCommitMessageChange: (String) -> Unit,
   onToggleSkipHidden: (Boolean) -> Unit,
+  onToggleIncludeSourceFolderName: (Boolean) -> Unit,
   onToggleFileIncluded: (String) -> Unit,
   onRemoveStagedFile: (String) -> Unit,
   onClearStagedFiles: () -> Unit,
@@ -213,7 +216,7 @@ fun UploadScreen(
               verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
               Text(
-                text = "Memindai struktur file & folder...",
+                text = "Memindai / mengekstrak file & folder...",
                 style = MaterialTheme.typography.titleSmall,
               )
               LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -227,23 +230,31 @@ fun UploadScreen(
         item {
           EmptyStagingHeroCard(
             skipHiddenFiles = uiState.skipHiddenFiles,
+            includeSourceFolderName = uiState.includeSourceFolderName,
             onToggleSkipHidden = onToggleSkipHidden,
+            onToggleIncludeSourceFolderName = onToggleIncludeSourceFolderName,
             onPickFiles = onPickFiles,
             onPickFolder = onPickFolder,
+            onPickZip = onPickZip,
             onCreateInlineFile = onCreateInlineFile,
           )
         }
       } else {
         item {
           CommitConfigurationCard(
+            repoFullName = uiState.selectedRepo?.fullName,
             targetFolderPrefix = uiState.targetFolderPrefix,
             commitMessage = uiState.commitMessage,
             includedFileCount = uiState.includedFileCount,
             includedTotalBytes = uiState.includedTotalBytes,
+            hasPickedFolders = uiState.hasPickedFolders,
+            includeSourceFolderName = uiState.includeSourceFolderName,
             onTargetFolderChange = onTargetFolderChange,
             onCommitMessageChange = onCommitMessageChange,
+            onToggleIncludeSourceFolderName = onToggleIncludeSourceFolderName,
             onPickMoreFiles = onPickFiles,
             onPickMoreFolder = onPickFolder,
+            onPickMoreZip = onPickZip,
             onCreateInlineFile = onCreateInlineFile,
             onClearAll = onClearStagedFiles,
           )
@@ -274,6 +285,7 @@ fun UploadScreen(
           StagedFileRow(
             item = item,
             targetFolderPrefix = uiState.targetFolderPrefix,
+            includeSourceFolderName = uiState.includeSourceFolderName,
             onToggleInclude = { onToggleFileIncluded(item.id) },
             onRemove = { onRemoveStagedFile(item.id) },
           )
@@ -653,9 +665,12 @@ private fun ActiveRepositoryCard(
 @Composable
 private fun EmptyStagingHeroCard(
   skipHiddenFiles: Boolean,
+  includeSourceFolderName: Boolean,
   onToggleSkipHidden: (Boolean) -> Unit,
+  onToggleIncludeSourceFolderName: (Boolean) -> Unit,
   onPickFiles: () -> Unit,
   onPickFolder: () -> Unit,
+  onPickZip: () -> Unit,
   onCreateInlineFile: () -> Unit,
 ) {
   Card(
@@ -684,11 +699,11 @@ private fun EmptyStagingHeroCard(
         verticalArrangement = Arrangement.spacedBy(4.dp),
       ) {
         Text(
-          text = "Pilih File atau Folder untuk Diunggah",
+          text = "Pilih File, Folder, atau Arsip ZIP",
           style = MaterialTheme.typography.titleLarge,
         )
         Text(
-          text = "Ambil file/folder dari HP atau buat file teks baru langsung di sini. Setelah dipilih, tombol Unggah ke GitHub akan muncul.",
+          text = "Seperti unggah dari komputer: folder atau file .zip akan otomatis diekstrak isinya agar siap diunggah langsung ke root atau folder tujuan repository.",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -724,17 +739,34 @@ private fun EmptyStagingHeroCard(
         }
       }
 
-      FilledTonalButton(
-        onClick = onCreateInlineFile,
-        shape = RoundedCornerShape(14.dp),
-        modifier = Modifier
-          .fillMaxWidth()
-          .height(48.dp)
-          .testTag("create_inline_file_button"),
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
       ) {
-        Icon(Icons.Default.EditNote, contentDescription = null, modifier = Modifier.size(20.dp))
-        Spacer(modifier = Modifier.width(8.dp))
-        Text("Buat File Teks / Kode Baru")
+        FilledTonalButton(
+          onClick = onPickZip,
+          shape = RoundedCornerShape(14.dp),
+          modifier = Modifier
+            .weight(1f)
+            .height(50.dp)
+            .testTag("pick_zip_button"),
+        ) {
+          Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(20.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Ekstrak ZIP", maxLines = 1)
+        }
+        FilledTonalButton(
+          onClick = onCreateInlineFile,
+          shape = RoundedCornerShape(14.dp),
+          modifier = Modifier
+            .weight(1f)
+            .height(50.dp)
+            .testTag("create_inline_file_button"),
+        ) {
+          Icon(Icons.Default.EditNote, contentDescription = null, modifier = Modifier.size(20.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("File Teks", maxLines = 1)
+        }
       }
 
       Surface(
@@ -742,29 +774,60 @@ private fun EmptyStagingHeroCard(
         color = MaterialTheme.colorScheme.surfaceVariant,
         modifier = Modifier.fillMaxWidth(),
       ) {
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 8.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-          Column(modifier = Modifier.weight(1f)) {
-            Text(
-              text = "Lewati file tersembunyi",
-              style = MaterialTheme.typography.titleSmall,
-            )
-            Text(
-              text = "Abaikan .git, .DS_Store, Thumbs.db",
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
+        Column(modifier = Modifier.fillMaxWidth()) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Lewati file tersembunyi",
+                style = MaterialTheme.typography.titleSmall,
+              )
+              Text(
+                text = "Abaikan .git, .DS_Store, Thumbs.db",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = skipHiddenFiles,
+              onCheckedChange = onToggleSkipHidden,
+              modifier = Modifier.testTag("skip_hidden_files_switch"),
             )
           }
-          Switch(
-            checked = skipHiddenFiles,
-            onCheckedChange = onToggleSkipHidden,
-            modifier = Modifier.testTag("skip_hidden_files_switch"),
-          )
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Sertakan nama folder terpilih",
+                style = MaterialTheme.typography.titleSmall,
+              )
+              Text(
+                text = if (includeSourceFolderName) {
+                  "Aktif: folder induk yang dipilih ikut dibuat di repo"
+                } else {
+                  "Nonaktif (mode komputer): hanya isi & subfolder di dalamnya"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = includeSourceFolderName,
+              onCheckedChange = onToggleIncludeSourceFolderName,
+              modifier = Modifier.testTag("include_source_folder_switch"),
+            )
+          }
         }
       }
     }
@@ -773,17 +836,30 @@ private fun EmptyStagingHeroCard(
 
 @Composable
 private fun CommitConfigurationCard(
+  repoFullName: String?,
   targetFolderPrefix: String,
   commitMessage: String,
   includedFileCount: Int,
   includedTotalBytes: Long,
+  hasPickedFolders: Boolean,
+  includeSourceFolderName: Boolean,
   onTargetFolderChange: (String) -> Unit,
   onCommitMessageChange: (String) -> Unit,
+  onToggleIncludeSourceFolderName: (Boolean) -> Unit,
   onPickMoreFiles: () -> Unit,
   onPickMoreFolder: () -> Unit,
+  onPickMoreZip: () -> Unit,
   onCreateInlineFile: () -> Unit,
   onClearAll: () -> Unit,
 ) {
+  val normalizedPrefix = remember(targetFolderPrefix) {
+    runCatching { PathSanitizer.sanitizeRepoRelativePath(targetFolderPrefix) }.getOrDefault("")
+  }
+  val destinationPreview = remember(repoFullName, normalizedPrefix) {
+    val repoPart = repoFullName ?: "repository"
+    if (normalizedPrefix.isEmpty()) "$repoPart/ (root repository)" else "$repoPart/$normalizedPrefix/"
+  }
+
   Card(
     shape = RoundedCornerShape(20.dp),
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -821,58 +897,123 @@ private fun CommitConfigurationCard(
         }
       }
 
-      Row(
+      Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        FilledTonalButton(
-          onClick = onPickMoreFiles,
-          contentPadding = PaddingValues(horizontal = 10.dp),
-          modifier = Modifier
-            .weight(1f)
-            .height(46.dp)
-            .testTag("add_more_files_button"),
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          Icon(Icons.Default.NoteAdd, contentDescription = null, modifier = Modifier.size(16.dp))
-          Spacer(modifier = Modifier.width(4.dp))
-          Text("+ File", maxLines = 1)
+          FilledTonalButton(
+            onClick = onPickMoreFiles,
+            contentPadding = PaddingValues(horizontal = 10.dp),
+            modifier = Modifier
+              .weight(1f)
+              .height(46.dp)
+              .testTag("add_more_files_button"),
+          ) {
+            Icon(Icons.Default.NoteAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("+ File", maxLines = 1)
+          }
+          FilledTonalButton(
+            onClick = onPickMoreFolder,
+            contentPadding = PaddingValues(horizontal = 10.dp),
+            modifier = Modifier
+              .weight(1f)
+              .height(46.dp)
+              .testTag("add_more_folder_button"),
+          ) {
+            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("+ Folder", maxLines = 1)
+          }
         }
-        FilledTonalButton(
-          onClick = onPickMoreFolder,
-          contentPadding = PaddingValues(horizontal = 10.dp),
-          modifier = Modifier
-            .weight(1f)
-            .height(46.dp)
-            .testTag("add_more_folder_button"),
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-          Spacer(modifier = Modifier.width(4.dp))
-          Text("+ Folder", maxLines = 1)
-        }
-        FilledTonalButton(
-          onClick = onCreateInlineFile,
-          contentPadding = PaddingValues(horizontal = 10.dp),
-          modifier = Modifier
-            .weight(1f)
-            .height(46.dp)
-            .testTag("add_more_inline_file_button"),
-        ) {
-          Icon(Icons.Default.EditNote, contentDescription = null, modifier = Modifier.size(16.dp))
-          Spacer(modifier = Modifier.width(4.dp))
-          Text("+ Teks", maxLines = 1)
+          FilledTonalButton(
+            onClick = onPickMoreZip,
+            contentPadding = PaddingValues(horizontal = 10.dp),
+            modifier = Modifier
+              .weight(1f)
+              .height(46.dp)
+              .testTag("add_more_zip_button"),
+          ) {
+            Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("+ Ekstrak ZIP", maxLines = 1)
+          }
+          FilledTonalButton(
+            onClick = onCreateInlineFile,
+            contentPadding = PaddingValues(horizontal = 10.dp),
+            modifier = Modifier
+              .weight(1f)
+              .height(46.dp)
+              .testTag("add_more_inline_file_button"),
+          ) {
+            Icon(Icons.Default.EditNote, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("+ File Teks", maxLines = 1)
+          }
         }
       }
 
       OutlinedTextField(
         value = targetFolderPrefix,
         onValueChange = onTargetFolderChange,
-        label = { Text("Folder Tujuan di Repository (opsional)") },
+        label = { Text("Buat / Pilih Folder di Repository (opsional)") },
         placeholder = { Text("contoh: docs/uploads (kosong = root repo)") },
+        supportingText = {
+          Text(
+            text = "Tujuan: $destinationPreview",
+            style = MonoCodeStyle,
+          )
+        },
         singleLine = true,
         modifier = Modifier
           .fillMaxWidth()
           .testTag("target_folder_prefix_input"),
       )
+
+      if (hasPickedFolders) {
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.surfaceVariant,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Sertakan nama folder terpilih",
+                style = MaterialTheme.typography.titleSmall,
+              )
+              Text(
+                text = if (includeSourceFolderName) {
+                  "Nama folder sumber ikut masuk ke path repository"
+                } else {
+                  "Mode komputer: hanya isi & subfolder yang diunggah"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = includeSourceFolderName,
+              onCheckedChange = onToggleIncludeSourceFolderName,
+              modifier = Modifier.testTag("staged_include_source_folder_switch"),
+            )
+          }
+        }
+      }
 
       OutlinedTextField(
         value = commitMessage,
@@ -893,12 +1034,14 @@ private fun CommitConfigurationCard(
 private fun StagedFileRow(
   item: StagedFileItem,
   targetFolderPrefix: String,
+  includeSourceFolderName: Boolean,
   onToggleInclude: () -> Unit,
   onRemove: () -> Unit,
 ) {
-  val previewPath = remember(targetFolderPrefix, item.relativePath) {
+  val previewPath = remember(targetFolderPrefix, item.relativePath, item.sourceFolderName, includeSourceFolderName) {
     runCatching {
-      PathSanitizer.buildTargetRepoPath(targetFolderPrefix, item.relativePath)
+      val effective = item.effectiveRelativePath(includeSourceFolderName)
+      PathSanitizer.buildTargetRepoPath(targetFolderPrefix, effective)
     }.getOrElse { item.relativePath }
   }
 

@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.util.Base64
 import com.example.data.files.PathSanitizer
+import com.example.data.files.SafFileScanner
 import com.example.data.files.StagedFileItem
 import com.example.data.local.GitPushDao
 import com.example.data.local.PendingUploadFileEntity
@@ -402,6 +403,7 @@ class GitPushRepository(
     targetFolderPrefix: String,
     commitMessage: String,
     stagedFiles: List<StagedFileItem>,
+    includeSourceFolderName: Boolean = false,
   ): Result<String> = withContext(Dispatchers.IO) {
     val activeFiles = stagedFiles.filter { it.isIncluded }
     if (activeFiles.isEmpty()) {
@@ -432,7 +434,8 @@ class GitPushRepository(
             "File '${item.displayName}' melebihi batas 45 MB untuk unggahan API."
           )
         }
-        val targetPath = PathSanitizer.buildTargetRepoPath(cleanPrefix, item.relativePath)
+        val effectivePath = item.effectiveRelativePath(includeSourceFolderName)
+        val targetPath = PathSanitizer.buildTargetRepoPath(cleanPrefix, effectivePath)
         PendingUploadFileEntity(
           jobId = jobId,
           targetPath = targetPath,
@@ -464,6 +467,10 @@ class GitPushRepository(
   }
 
   suspend fun cleanupPendingJob(jobId: String) = withContext(Dispatchers.IO) {
+    val files = dao.getPendingFiles(jobId)
+    files.forEach { file ->
+      SafFileScanner.cleanupCacheUriIfOwned(context, file.uriString)
+    }
     dao.deletePendingFilesForJob(jobId)
     dao.deletePendingJob(jobId)
   }

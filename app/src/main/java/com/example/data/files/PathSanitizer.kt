@@ -73,6 +73,41 @@ object PathSanitizer {
     return if (cleanPrefix.isEmpty()) cleanFile else "$cleanPrefix/$cleanFile"
   }
 
+  fun resolveFolderRelativePath(
+    relativePath: String,
+    sourceFolderName: String?,
+    includeSourceFolderName: Boolean,
+  ): String {
+    if (!includeSourceFolderName || sourceFolderName.isNullOrBlank()) {
+      return sanitizeRepoRelativePath(relativePath)
+    }
+    return sanitizeRepoRelativePath("$sourceFolderName/$relativePath")
+  }
+
+  fun detectSingleTopFolder(paths: List<String>): String? {
+    if (paths.isEmpty()) return null
+    var commonTop: String? = null
+    for (raw in paths) {
+      val clean = runCatching { sanitizeRepoRelativePath(raw) }.getOrNull() ?: return null
+      val slashIdx = clean.indexOf('/')
+      if (slashIdx <= 0) return null
+      val top = clean.substring(0, slashIdx)
+      if (commonTop == null) {
+        commonTop = top
+      } else if (commonTop != top) {
+        return null
+      }
+    }
+    return commonTop
+  }
+
+  fun hasHiddenOrNoiseSegment(relativePath: String): Boolean {
+    return relativePath
+      .split('/')
+      .filter { it.isNotEmpty() }
+      .any { isHiddenOrSystemNoise(it) }
+  }
+
   fun isHiddenOrSystemNoise(name: String): Boolean {
     val lower = name.lowercase(Locale.ROOT)
     return name.startsWith(".") ||
