@@ -1,10 +1,13 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.net.Uri
 import android.util.Base64
 import com.example.data.files.PathSanitizer
 import com.example.data.files.StagedFileItem
 import com.example.data.local.GitPushDao
+import com.example.data.local.PendingUploadFileEntity
+import com.example.data.local.PendingUploadJobEntity
 import com.example.data.local.RegisteredRepoEntity
 import com.example.data.local.UploadHistoryEntity
 import com.example.data.remote.CreateBlobRequest
@@ -21,14 +24,24 @@ import com.example.data.remote.TreeEntryRequest
 import com.example.data.remote.UpdateRefRequest
 import com.example.data.security.GitHubUserProfile
 import com.example.data.security.SecureTokenStorage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import retrofit2.Response
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.URLEncoder
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 sealed interface UploadPhaseUpdate {
   data class Preparing(val message: String) : UploadPhaseUpdate
@@ -49,6 +62,14 @@ data class UploadResultSummary(
   val repoFullName: String,
 )
 
+sealed interface UploadJobOutcome {
+  data class Success(val summary: UploadResultSummary) : UploadJobOutcome
+  data class TransientFailure(val reason: String) : UploadJobOutcome
+  data class PermanentFailure(val reason: String) : UploadJobOutcome
+}
+
+private class TransientApiException(message: String) : IllegalStateException(message)
+
 class GitPushRepository(
   private val context: Context,
   private val dao: GitPushDao,
@@ -57,6 +78,9 @@ class GitPushRepository(
 ) {
   companion object {
     const val MAX_SINGLE_FILE_BYTES = 45L * 1024L * 1024L // 45 MB safe mobile limit
+    private const val TREE_CHUNK_SIZE = 150
+    private const val MAX_CONCURRENT_BLOBS = 3
+    private const val MAX_RETRY_ATTEMPTS = 4
   }
 
   val registeredReposFlow: Flow<List<RegisteredRepoEntity>> = dao.observeRegisteredRepos()
@@ -118,9 +142,11 @@ class GitPushRepository(
       ?: return@withContext Result.failure(IllegalStateException("Hubungkan Token GitHub terlebih dahulu."))
 
     runCatching {
-      val response = api.getUserRepositories("Bearer $token")
+      val response = executeWithRetry("memuat repository") {
+        api.getUserRepositories("Bearer $token")
+      }
       if (!response.isSuccessful || response.body() == null) {
-        throw IllegalStateException(extractApiError(response, "Gagal memuat daftar repository dari GitHub."))
+        throw IllegalStateException(extractApiError(response, "Gagal memuat daftar repository dari GitHub.", hasAuth = true))
       }
       response.body()!!
     }
@@ -159,7 +185,9 @@ class GitPushRepository(
             "Hubungkan Token GitHub terlebih dahulu untuk memverifikasi repository, atau matikan opsi 'Verifikasi lewat GitHub API'."
           )
         }
-        val response = api.getRepository(authHeader, parsed.owner, parsed.name)
+        val response = executeWithRetry("memeriksa repository") {
+          api.getRepository(authHeader, parsed.owner, parsed.name)
+        }
         if (!response.isSuccessful || response.body() == null) {
           throw IllegalStateException(
             extractApiError(
@@ -231,22 +259,24 @@ class GitPushRepository(
       )
 
     runCatching {
-      val response = api.createRepository(
-        authHeader = "Bearer $token",
-        request = CreateRepoRequest(
-          name = cleanName,
-          description = description.trim(),
-          private = isPrivate,
-          autoInit = true,
-        ),
-      )
+      val response = executeWithRetry("membuat repository") {
+        api.createRepository(
+          authHeader = "Bearer $token",
+          request = CreateRepoRequest(
+            name = cleanName,
+            description = description.trim(),
+            private = isPrivate,
+            autoInit = true,
+          ),
+        )
+      }
       if (!response.isSuccessful || response.body() == null) {
         val hint = if (response.code() == 403 || response.code() == 404) {
           "Pastikan token memiliki izin 'repo' (Classic) atau 'Administration: Read & write' (Fine-grained)."
         } else {
           "Gagal membuat repository baru di GitHub."
         }
-        throw IllegalStateException(extractApiError(response, hint))
+        throw IllegalStateException(extractApiError(response, hint, hasAuth = true))
       }
       val remote = response.body()!!
       val entity = RegisteredRepoEntity(
@@ -318,7 +348,9 @@ class GitPushRepository(
       ?: return@withContext Result.success(emptyList())
 
     runCatching {
-      val response = api.getBranches("Bearer $token", owner, name)
+      val response = executeWithRetry("memuat branch") {
+        api.getBranches("Bearer $token", owner, name)
+      }
       if (!response.isSuccessful) {
         if (response.code() == 404 || response.code() == 409) {
           return@runCatching emptyList()
@@ -343,13 +375,15 @@ class GitPushRepository(
     runCatching {
       val cleanPath = PathSanitizer.sanitizeRepoRelativePath(path)
       val encodedPath = if (cleanPath.isEmpty()) "" else encodePathSegments(cleanPath)
-      val response = api.getRepoContents(
-        authHeader = "Bearer $token",
-        owner = owner,
-        repo = name,
-        path = encodedPath,
-        ref = branch?.takeIf { it.isNotBlank() },
-      )
+      val response = executeWithRetry("membaca folder") {
+        api.getRepoContents(
+          authHeader = "Bearer $token",
+          owner = owner,
+          repo = name,
+          path = encodedPath,
+          ref = branch?.takeIf { it.isNotBlank() },
+        )
+      }
       if (!response.isSuccessful) {
         if (response.code() == 404) {
           return@runCatching emptyList()
@@ -362,285 +396,472 @@ class GitPushRepository(
     }
   }
 
-  suspend fun uploadStagedFiles(
+  suspend fun createPendingUploadJob(
     repo: RegisteredRepoEntity,
     branch: String,
     targetFolderPrefix: String,
     commitMessage: String,
     stagedFiles: List<StagedFileItem>,
-    onProgress: (UploadPhaseUpdate) -> Unit,
-  ): Result<UploadResultSummary> = withContext(Dispatchers.IO) {
+  ): Result<String> = withContext(Dispatchers.IO) {
     val activeFiles = stagedFiles.filter { it.isIncluded }
     if (activeFiles.isEmpty()) {
       return@withContext Result.failure(IllegalArgumentException("Pilih minimal satu file untuk diunggah."))
     }
 
-    val token = tokenStorage.getDecryptedToken()
-      ?: return@withContext Result.failure(
+    if (tokenStorage.getDecryptedToken() == null) {
+      return@withContext Result.failure(
         IllegalStateException("Token GitHub belum terhubung. Tambahkan token terlebih dahulu.")
       )
-
-    val authHeader = "Bearer $token"
-    val cleanBranch = branch.trim().ifBlank { repo.defaultBranch.ifBlank { "main" } }
-    val cleanPrefix = runCatching { PathSanitizer.sanitizeRepoRelativePath(targetFolderPrefix) }
-      .getOrElse { return@withContext Result.failure(it) }
-    val finalMessage = commitMessage.trim().ifBlank {
-      if (activeFiles.size == 1) {
-        "Upload ${activeFiles.first().displayName} via GitPush"
-      } else {
-        "Upload ${activeFiles.size} files via GitPush"
-      }
     }
 
-    val totalBytes = activeFiles.sumOf { it.sizeBytes }
+    runCatching {
+      val cleanBranch = branch.trim().ifBlank { repo.defaultBranch.ifBlank { "main" } }
+      val cleanPrefix = PathSanitizer.sanitizeRepoRelativePath(targetFolderPrefix)
+      val finalMessage = commitMessage.trim().ifBlank {
+        if (activeFiles.size == 1) {
+          "Upload ${activeFiles.first().displayName} via GitPush"
+        } else {
+          "Upload ${activeFiles.size} files via GitPush"
+        }
+      }
 
-    return@withContext try {
-      onProgress(UploadPhaseUpdate.Preparing("Memeriksa branch '$cleanBranch' di ${repo.fullName}..."))
-
-      // Validate file sizes & target paths upfront
-      val resolvedPaths = activeFiles.map { item ->
+      val jobId = UUID.randomUUID().toString()
+      val pendingFiles = activeFiles.map { item ->
         if (item.sizeBytes > MAX_SINGLE_FILE_BYTES) {
           throw IllegalArgumentException(
             "File '${item.displayName}' melebihi batas 45 MB untuk unggahan API."
           )
         }
         val targetPath = PathSanitizer.buildTargetRepoPath(cleanPrefix, item.relativePath)
-        item to targetPath
+        PendingUploadFileEntity(
+          jobId = jobId,
+          targetPath = targetPath,
+          displayName = item.displayName,
+          uriString = item.uri.toString(),
+          inlineContent = item.inlineContent,
+          sizeBytes = item.sizeBytes,
+          uploadedBlobSha = null,
+        )
       }
 
-      val encodedBranch = encodePathSegments(cleanBranch)
-      val refResponse = api.getBranchRef(authHeader, repo.owner, repo.name, encodedBranch)
+      val job = PendingUploadJobEntity(
+        jobId = jobId,
+        repoId = repo.id,
+        repoFullName = repo.fullName,
+        owner = repo.owner,
+        repoName = repo.name,
+        branch = cleanBranch,
+        targetFolder = cleanPrefix,
+        commitMessage = finalMessage,
+        totalFiles = pendingFiles.size,
+        totalBytes = pendingFiles.sumOf { it.sizeBytes },
+      )
 
-      var baseCommitSha: String? = null
-      var baseTreeSha: String? = null
-      var filesToCommit = resolvedPaths
+      dao.insertPendingJob(job)
+      dao.insertPendingFiles(pendingFiles)
+      jobId
+    }
+  }
+
+  suspend fun cleanupPendingJob(jobId: String) = withContext(Dispatchers.IO) {
+    dao.deletePendingFilesForJob(jobId)
+    dao.deletePendingJob(jobId)
+  }
+
+  suspend fun recordCancelledOrFailedJob(jobId: String, errorMessage: String) = withContext(Dispatchers.IO) {
+    val job = dao.getPendingJob(jobId)
+    if (job != null) {
+      dao.insertHistory(
+        UploadHistoryEntity(
+          repoId = job.repoId,
+          repoFullName = job.repoFullName,
+          branch = job.branch,
+          targetFolder = job.targetFolder,
+          commitMessage = job.commitMessage,
+          fileCount = job.totalFiles,
+          totalBytes = job.totalBytes,
+          status = "FAILED",
+          errorMessage = errorMessage,
+        )
+      )
+    }
+    cleanupPendingJob(jobId)
+  }
+
+  suspend fun executePersistedUploadJob(
+    jobId: String,
+    onProgress: suspend (UploadPhaseUpdate) -> Unit,
+  ): UploadJobOutcome = withContext(Dispatchers.IO) {
+    val job = dao.getPendingJob(jobId)
+      ?: return@withContext UploadJobOutcome.PermanentFailure("Data antrean unggah tidak ditemukan.")
+    val pendingFiles = dao.getPendingFiles(jobId)
+    if (pendingFiles.isEmpty()) {
+      cleanupPendingJob(jobId)
+      return@withContext UploadJobOutcome.PermanentFailure("Tidak ada file dalam antrean unggah.")
+    }
+
+    val token = tokenStorage.getDecryptedToken()
+      ?: return@withContext UploadJobOutcome.PermanentFailure("Token GitHub belum terhubung.")
+
+    val authHeader = "Bearer $token"
+    val repoHtmlUrl = "https://github.com/${job.owner}/${job.repoName}"
+
+    try {
+      onProgress(UploadPhaseUpdate.Preparing("Memeriksa branch '${job.branch}' di ${job.repoFullName}..."))
+
+      val encodedBranch = encodePathSegments(job.branch)
+      val refResponse = executeWithRetry("memeriksa branch") {
+        api.getBranchRef(authHeader, job.owner, job.repoName, encodedBranch)
+      }
+
+      var baseCommitSha: String?
+      var baseTreeSha: String?
+      var filesForBlobPhase = pendingFiles
       var bootstrapCommitSha: String? = null
       var bootstrapCommitUrl: String? = null
 
       if (refResponse.isSuccessful && refResponse.body() != null) {
         baseCommitSha = refResponse.body()!!.obj.sha
-        val commitResp = api.getCommit(authHeader, repo.owner, repo.name, baseCommitSha)
+        val commitResp = executeWithRetry("membaca commit terakhir") {
+          api.getCommit(authHeader, job.owner, job.repoName, baseCommitSha!!)
+        }
         if (!commitResp.isSuccessful || commitResp.body() == null) {
-          throw IllegalStateException(extractApiError(commitResp, "Gagal membaca commit branch '$cleanBranch'."))
+          throw classifyFailure(commitResp, "Gagal membaca commit branch '${job.branch}'.")
         }
         baseTreeSha = commitResp.body()!!.tree.sha
       } else if (refResponse.code() == 404 || refResponse.code() == 409) {
-        // Empty repository or new branch: bootstrap first file via Contents API
-        val (firstItem, firstPath) = resolvedPaths.first()
-        onProgress(UploadPhaseUpdate.UploadingFile(1, resolvedPaths.size, firstPath))
-        val firstBase64 = readUriAsBase64(firstItem)
-        val putResp = api.putFileContent(
-          authHeader = authHeader,
-          owner = repo.owner,
-          repo = repo.name,
-          path = encodePathSegments(firstPath),
-          request = PutContentRequest(
-            message = finalMessage,
-            content = firstBase64,
-            branch = cleanBranch,
-          ),
-        )
-        if (!putResp.isSuccessful || putResp.body() == null) {
-          throw IllegalStateException(
-            extractApiError(
-              putResp,
-              "Gagal mengunggah '${firstPath}' ke branch '$cleanBranch'."
-            )
+        val firstFile = pendingFiles.first()
+        onProgress(UploadPhaseUpdate.UploadingFile(1, pendingFiles.size, firstFile.targetPath))
+        val firstBase64 = readPendingFileAsBase64(firstFile)
+        val putResp = executeWithRetry("inisialisasi branch") {
+          api.putFileContent(
+            authHeader = authHeader,
+            owner = job.owner,
+            repo = job.repoName,
+            path = encodePathSegments(firstFile.targetPath),
+            request = PutContentRequest(
+              message = job.commitMessage,
+              content = firstBase64,
+              branch = job.branch,
+            ),
           )
+        }
+        if (!putResp.isSuccessful || putResp.body() == null) {
+          throw classifyFailure(putResp, "Gagal mengunggah '${firstFile.targetPath}' ke branch '${job.branch}'.")
         }
         bootstrapCommitSha = putResp.body()!!.commit.sha
         bootstrapCommitUrl = putResp.body()!!.commit.htmlUrl
 
-        if (resolvedPaths.size == 1) {
-          val url = bootstrapCommitUrl ?: "${repo.htmlUrl}/commit/$bootstrapCommitSha"
-          recordSuccess(repo, cleanBranch, cleanPrefix, finalMessage, bootstrapCommitSha, url, 1, totalBytes)
-          return@withContext Result.success(
+        if (pendingFiles.size == 1) {
+          val url = bootstrapCommitUrl ?: "$repoHtmlUrl/commit/$bootstrapCommitSha"
+          recordJobSuccess(job, bootstrapCommitSha, url)
+          cleanupPendingJob(jobId)
+          return@withContext UploadJobOutcome.Success(
             UploadResultSummary(
               commitSha = bootstrapCommitSha,
               commitUrl = url,
               fileCount = 1,
-              totalBytes = totalBytes,
-              branch = cleanBranch,
-              repoFullName = repo.fullName,
+              totalBytes = job.totalBytes,
+              branch = job.branch,
+              repoFullName = job.repoFullName,
             )
           )
         }
 
-        // Now branch exists! Fetch commit & tree to commit remaining files atomically
-        val newRefResp = api.getBranchRef(authHeader, repo.owner, repo.name, encodedBranch)
+        val newRefResp = executeWithRetry("membaca ref baru") {
+          api.getBranchRef(authHeader, job.owner, job.repoName, encodedBranch)
+        }
         if (!newRefResp.isSuccessful || newRefResp.body() == null) {
-          throw IllegalStateException("Branch '$cleanBranch' berhasil dibuat tetapi gagal membaca ref terbaru.")
+          throw TransientApiException("Branch '${job.branch}' baru dibuat, menunggu sinkronisasi GitHub.")
         }
         baseCommitSha = newRefResp.body()!!.obj.sha
-        val commitResp = api.getCommit(authHeader, repo.owner, repo.name, baseCommitSha)
-        baseTreeSha = commitResp.body()?.tree?.sha
-          ?: throw IllegalStateException("Gagal membaca root tree commit.")
-        filesToCommit = resolvedPaths.drop(1)
+        val commitResp = executeWithRetry("membaca tree baru") {
+          api.getCommit(authHeader, job.owner, job.repoName, baseCommitSha!!)
+        }
+        if (!commitResp.isSuccessful || commitResp.body() == null) {
+          throw classifyFailure(commitResp, "Gagal membaca root tree commit.")
+        }
+        baseTreeSha = commitResp.body()!!.tree.sha
+        filesForBlobPhase = pendingFiles.drop(1)
       } else {
-        throw IllegalStateException(extractApiError(refResponse, "Gagal mengakses branch '$cleanBranch'."))
+        throw classifyFailure(refResponse, "Gagal mengakses branch '${job.branch}'.")
       }
 
-      // Create blobs for each file in the atomic commit
-      val treeEntries = mutableListOf<TreeEntryRequest>()
-      val offsetCompleted = if (bootstrapCommitSha != null) 1 else 0
-      val totalFiles = resolvedPaths.size
+      // Parallel blob uploads with Room checkpoints (resume-safe!)
+      val totalFiles = pendingFiles.size
+      val initialDone = (if (bootstrapCommitSha != null) 1 else 0) +
+        filesForBlobPhase.count { !it.uploadedBlobSha.isNullOrBlank() }
+      val completedCounter = AtomicInteger(initialDone)
+      val semaphore = Semaphore(MAX_CONCURRENT_BLOBS)
 
-      filesToCommit.forEachIndexed { index, (item, targetPath) ->
-        currentCoroutineContext().ensureActive()
-        onProgress(
-          UploadPhaseUpdate.UploadingFile(
-            completed = offsetCompleted + index + 1,
-            total = totalFiles,
-            currentFilePath = targetPath,
-          )
-        )
-        if (filesToCommit.size > 3 && index > 0) {
-          kotlinx.coroutines.delay(80L)
-        }
-        val base64Content = readUriAsBase64(item)
-        var blobResp = api.createBlob(
-          authHeader = authHeader,
-          owner = repo.owner,
-          repo = repo.name,
-          request = CreateBlobRequest(content = base64Content, encoding = "base64"),
-        )
-        if (blobResp.code() == 403 && blobResp.headers()["Retry-After"] != null) {
-          val retrySec = blobResp.headers()["Retry-After"]?.toLongOrNull()?.coerceIn(1L, 5L) ?: 2L
-          kotlinx.coroutines.delay(retrySec * 1000L)
-          blobResp = api.createBlob(
-            authHeader = authHeader,
-            owner = repo.owner,
-            repo = repo.name,
-            request = CreateBlobRequest(content = base64Content, encoding = "base64"),
-          )
-        }
-        if (!blobResp.isSuccessful || blobResp.body() == null) {
-          throw IllegalStateException(extractApiError(blobResp, "Gagal mengunggah blob untuk '$targetPath'.", hasAuth = true))
-        }
-        treeEntries += TreeEntryRequest(
-          path = targetPath,
-          mode = "100644",
-          type = "blob",
-          sha = blobResp.body()!!.sha,
-        )
+      val treeEntries = coroutineScope {
+        filesForBlobPhase.map { pending ->
+          async(Dispatchers.IO) {
+            semaphore.withPermit {
+              currentCoroutineContext().ensureActive()
+              val existingSha = pending.uploadedBlobSha
+              if (!existingSha.isNullOrBlank()) {
+                return@withPermit TreeEntryRequest(
+                  path = pending.targetPath,
+                  mode = "100644",
+                  type = "blob",
+                  sha = existingSha,
+                )
+              }
+
+              val base64Content = readPendingFileAsBase64(pending)
+              val blobResp = executeWithRetry("unggah ${pending.displayName}") {
+                api.createBlob(
+                  authHeader = authHeader,
+                  owner = job.owner,
+                  repo = job.repoName,
+                  request = CreateBlobRequest(content = base64Content, encoding = "base64"),
+                )
+              }
+              if (!blobResp.isSuccessful || blobResp.body() == null) {
+                throw classifyFailure(blobResp, "Gagal mengunggah blob untuk '${pending.targetPath}'.")
+              }
+              val blobSha = blobResp.body()!!.sha
+              dao.markPendingFileBlobUploaded(pending.id, blobSha)
+
+              val doneNow = completedCounter.incrementAndGet()
+              onProgress(
+                UploadPhaseUpdate.UploadingFile(
+                  completed = doneNow.coerceAtMost(totalFiles),
+                  total = totalFiles,
+                  currentFilePath = pending.targetPath,
+                )
+              )
+
+              TreeEntryRequest(
+                path = pending.targetPath,
+                mode = "100644",
+                type = "blob",
+                sha = blobSha,
+              )
+            }
+          }
+        }.awaitAll()
       }
 
+      // Build tree in safe chunks & commit (with 422 fast-forward auto-rebase if branch moved)
       onProgress(UploadPhaseUpdate.Finalizing("Menyusun tree & membuat commit..."))
-      val treeResp = api.createTree(
+      val (newCommitSha, commitUrl) = commitTreeWithConflictRecovery(
         authHeader = authHeader,
-        owner = repo.owner,
-        repo = repo.name,
-        request = CreateTreeRequest(baseTree = baseTreeSha, tree = treeEntries),
-      )
-      if (!treeResp.isSuccessful || treeResp.body() == null) {
-        throw IllegalStateException(extractApiError(treeResp, "Gagal membuat Git tree di repository."))
-      }
-
-      val commitResp = api.createCommit(
-        authHeader = authHeader,
-        owner = repo.owner,
-        repo = repo.name,
-        request = CreateCommitRequest(
-          message = finalMessage,
-          tree = treeResp.body()!!.sha,
-          parents = listOf(baseCommitSha!!),
-        ),
-      )
-      if (!commitResp.isSuccessful || commitResp.body() == null) {
-        throw IllegalStateException(extractApiError(commitResp, "Gagal membuat commit baru."))
-      }
-      val newCommitSha = commitResp.body()!!.sha
-      val commitUrl = commitResp.body()!!.htmlUrl ?: "${repo.htmlUrl}/commit/$newCommitSha"
-
-      onProgress(UploadPhaseUpdate.Finalizing("Memperbarui branch '$cleanBranch'..."))
-      val updateResp = api.updateRef(
-        authHeader = authHeader,
-        owner = repo.owner,
-        repo = repo.name,
-        branch = encodedBranch,
-        request = UpdateRefRequest(sha = newCommitSha, force = false),
-      )
-      if (!updateResp.isSuccessful) {
-        throw IllegalStateException(extractApiError(updateResp, "Gagal memperbarui pointer branch '$cleanBranch'."))
-      }
-
-      recordSuccess(
-        repo = repo,
-        branch = cleanBranch,
-        targetFolder = cleanPrefix,
-        commitMessage = finalMessage,
-        commitSha = newCommitSha,
-        commitUrl = commitUrl,
-        fileCount = totalFiles,
-        totalBytes = totalBytes,
+        job = job,
+        encodedBranch = encodedBranch,
+        repoHtmlUrl = repoHtmlUrl,
+        initialBaseCommitSha = baseCommitSha!!,
+        initialBaseTreeSha = baseTreeSha!!,
+        treeEntries = treeEntries,
+        onProgress = onProgress,
       )
 
-      Result.success(
+      recordJobSuccess(job, newCommitSha, commitUrl)
+      cleanupPendingJob(jobId)
+
+      UploadJobOutcome.Success(
         UploadResultSummary(
           commitSha = newCommitSha,
           commitUrl = commitUrl,
           fileCount = totalFiles,
-          totalBytes = totalBytes,
-          branch = cleanBranch,
-          repoFullName = repo.fullName,
+          totalBytes = job.totalBytes,
+          branch = job.branch,
+          repoFullName = job.repoFullName,
         )
       )
+    } catch (c: CancellationException) {
+      throw c
+    } catch (t: TransientApiException) {
+      UploadJobOutcome.TransientFailure(t.message ?: "Koneksi atau server GitHub sibuk. Mencoba ulang otomatis...")
+    } catch (io: IOException) {
+      UploadJobOutcome.TransientFailure("Koneksi terputus (${io.localizedMessage ?: "jaringan tidak stabil"}). Melanjutkan otomatis saat terhubung...")
     } catch (e: Exception) {
       val msg = e.message ?: "Terjadi kesalahan saat mengunggah ke GitHub."
-      dao.insertHistory(
-        UploadHistoryEntity(
-          repoId = repo.id,
-          repoFullName = repo.fullName,
-          branch = cleanBranch,
-          targetFolder = cleanPrefix,
-          commitMessage = finalMessage,
-          fileCount = activeFiles.size,
-          totalBytes = totalBytes,
-          status = "FAILED",
-          errorMessage = msg,
-        )
-      )
-      Result.failure(e)
+      recordCancelledOrFailedJob(jobId, msg)
+      UploadJobOutcome.PermanentFailure(msg)
     }
   }
 
-  private suspend fun recordSuccess(
-    repo: RegisteredRepoEntity,
-    branch: String,
-    targetFolder: String,
-    commitMessage: String,
+  private suspend fun commitTreeWithConflictRecovery(
+    authHeader: String,
+    job: PendingUploadJobEntity,
+    encodedBranch: String,
+    repoHtmlUrl: String,
+    initialBaseCommitSha: String,
+    initialBaseTreeSha: String,
+    treeEntries: List<TreeEntryRequest>,
+    onProgress: suspend (UploadPhaseUpdate) -> Unit,
+  ): Pair<String, String> {
+    var currentBaseCommitSha = initialBaseCommitSha
+    var currentBaseTreeSha = initialBaseTreeSha
+
+    repeat(2) { attempt ->
+      val chunks = treeEntries.chunked(TREE_CHUNK_SIZE)
+      var runningTreeSha = currentBaseTreeSha
+
+      chunks.forEachIndexed { chunkIdx, chunkEntries ->
+        if (chunks.size > 1) {
+          onProgress(
+            UploadPhaseUpdate.Finalizing("Menyusun tree bagian ${chunkIdx + 1}/${chunks.size}...")
+          )
+        }
+        val treeResp = executeWithRetry("membuat Git tree") {
+          api.createTree(
+            authHeader = authHeader,
+            owner = job.owner,
+            repo = job.repoName,
+            request = CreateTreeRequest(baseTree = runningTreeSha, tree = chunkEntries),
+          )
+        }
+        if (!treeResp.isSuccessful || treeResp.body() == null) {
+          throw classifyFailure(treeResp, "Gagal membuat Git tree di repository.")
+        }
+        runningTreeSha = treeResp.body()!!.sha
+      }
+
+      onProgress(UploadPhaseUpdate.Finalizing("Membuat commit ke '${job.branch}'..."))
+      val commitResp = executeWithRetry("membuat commit") {
+        api.createCommit(
+          authHeader = authHeader,
+          owner = job.owner,
+          repo = job.repoName,
+          request = CreateCommitRequest(
+            message = job.commitMessage,
+            tree = runningTreeSha,
+            parents = listOf(currentBaseCommitSha),
+          ),
+        )
+      }
+      if (!commitResp.isSuccessful || commitResp.body() == null) {
+        throw classifyFailure(commitResp, "Gagal membuat commit baru.")
+      }
+
+      val newCommitSha = commitResp.body()!!.sha
+      val commitUrl = commitResp.body()!!.htmlUrl ?: "$repoHtmlUrl/commit/$newCommitSha"
+
+      onProgress(UploadPhaseUpdate.Finalizing("Memperbarui branch '${job.branch}'..."))
+      val updateResp = executeWithRetry("memperbarui branch") {
+        api.updateRef(
+          authHeader = authHeader,
+          owner = job.owner,
+          repo = job.repoName,
+          branch = encodedBranch,
+          request = UpdateRefRequest(sha = newCommitSha, force = false),
+        )
+      }
+
+      if (updateResp.isSuccessful) {
+        return newCommitSha to commitUrl
+      }
+
+      // Fast-forward conflict (branch updated externally during long upload): refresh head & re-apply!
+      if (updateResp.code() == 422 && attempt == 0) {
+        onProgress(UploadPhaseUpdate.Finalizing("Menyelaraskan commit terbaru di branch '${job.branch}'..."))
+        val latestRef = executeWithRetry("membaca ref terbaru") {
+          api.getBranchRef(authHeader, job.owner, job.repoName, encodedBranch)
+        }
+        val latestCommitSha = latestRef.body()?.obj?.sha
+          ?: throw classifyFailure(updateResp, "Gagal memperbarui branch '${job.branch}'.")
+        val latestCommit = executeWithRetry("membaca tree terbaru") {
+          api.getCommit(authHeader, job.owner, job.repoName, latestCommitSha)
+        }
+        currentBaseCommitSha = latestCommitSha
+        currentBaseTreeSha = latestCommit.body()?.tree?.sha
+          ?: throw classifyFailure(updateResp, "Gagal membaca tree terbaru branch '${job.branch}'.")
+      } else {
+        throw classifyFailure(updateResp, "Gagal memperbarui pointer branch '${job.branch}'.")
+      }
+    }
+
+    throw TransientApiException("Branch berubah bersamaan. Mencoba menyelaraskan ulang...")
+  }
+
+  private suspend fun <T> executeWithRetry(
+    actionLabel: String,
+    block: suspend () -> Response<T>,
+  ): Response<T> {
+    var lastException: Exception? = null
+    for (attempt in 1..MAX_RETRY_ATTEMPTS) {
+      currentCoroutineContext().ensureActive()
+      try {
+        val response = block()
+        if (response.isSuccessful) return response
+
+        val code = response.code()
+        val retryAfterSec = response.headers()["Retry-After"]?.toLongOrNull()
+        val isTransientHttp = code == 408 || code == 429 || code in 500..599 ||
+          (code == 403 && (retryAfterSec != null || response.headers()["X-RateLimit-Remaining"] != "0" && peekErrorMessage(response)?.contains("secondary", ignoreCase = true) == true))
+
+        if (!isTransientHttp || attempt == MAX_RETRY_ATTEMPTS) {
+          return response
+        }
+
+        val backoffMs = if (retryAfterSec != null) {
+          (retryAfterSec.coerceIn(1L, 10L)) * 1000L
+        } else {
+          (1000L * (1L shl (attempt - 1))).coerceAtMost(8000L)
+        }
+        delay(backoffMs)
+      } catch (c: CancellationException) {
+        throw c
+      } catch (io: IOException) {
+        lastException = io
+        if (attempt == MAX_RETRY_ATTEMPTS) {
+          throw io
+        }
+        val backoffMs = (1000L * (1L shl (attempt - 1))).coerceAtMost(8000L)
+        delay(backoffMs)
+      }
+    }
+    throw lastException ?: IOException("Gagal melakukan $actionLabel.")
+  }
+
+  private fun <T> classifyFailure(response: Response<T>, fallback: String): IllegalStateException {
+    val code = response.code()
+    val message = extractApiError(response, fallback, hasAuth = true)
+    return if (code == 408 || code == 429 || code in 500..599) {
+      TransientApiException(message)
+    } else if (code == 403 && message.contains("waktu singkat", ignoreCase = true)) {
+      TransientApiException(message)
+    } else {
+      IllegalStateException(message)
+    }
+  }
+
+  private suspend fun recordJobSuccess(
+    job: PendingUploadJobEntity,
     commitSha: String,
     commitUrl: String,
-    fileCount: Int,
-    totalBytes: Long,
   ) {
     val now = System.currentTimeMillis()
-    dao.updateLastUploadedAt(repo.id, now)
+    dao.updateLastUploadedAt(job.repoId, now)
     dao.insertHistory(
       UploadHistoryEntity(
-        repoId = repo.id,
-        repoFullName = repo.fullName,
-        branch = branch,
-        targetFolder = targetFolder,
-        commitMessage = commitMessage,
+        repoId = job.repoId,
+        repoFullName = job.repoFullName,
+        branch = job.branch,
+        targetFolder = job.targetFolder,
+        commitMessage = job.commitMessage,
         commitSha = commitSha,
         commitUrl = commitUrl,
-        fileCount = fileCount,
-        totalBytes = totalBytes,
+        fileCount = job.totalFiles,
+        totalBytes = job.totalBytes,
         status = "SUCCESS",
         timestamp = now,
       )
     )
   }
 
-  private fun readUriAsBase64(item: StagedFileItem): String {
-    item.inlineContent?.let { text ->
+  private fun readPendingFileAsBase64(file: PendingUploadFileEntity): String {
+    file.inlineContent?.let { text ->
       val rawBytes = text.toByteArray(Charsets.UTF_8)
       return Base64.encodeToString(rawBytes, Base64.NO_WRAP)
     }
 
+    val uri = Uri.parse(file.uriString)
     val resolver = context.contentResolver
-    val bytes = resolver.openInputStream(item.uri)?.use { input ->
+    val bytes = resolver.openInputStream(uri)?.use { input ->
       val buffer = ByteArray(16 * 1024)
       val output = ByteArrayOutputStream()
       var totalRead = 0L
@@ -650,13 +871,13 @@ class GitPushRepository(
         totalRead += read
         if (totalRead > MAX_SINGLE_FILE_BYTES) {
           throw IllegalArgumentException(
-            "File '${item.displayName}' melebihi batas ukuran 45 MB."
+            "File '${file.displayName}' melebihi batas ukuran 45 MB."
           )
         }
         output.write(buffer, 0, read)
       }
       output.toByteArray()
-    } ?: throw IllegalStateException("Tidak dapat membaca file '${item.displayName}'.")
+    } ?: throw IllegalStateException("Tidak dapat membaca file '${file.displayName}'. Pastikan file masih tersedia.")
 
     return Base64.encodeToString(bytes, Base64.NO_WRAP)
   }
@@ -669,19 +890,26 @@ class GitPushRepository(
       }
   }
 
+  private fun <T> peekErrorMessage(response: Response<T>): String? {
+    val errorBody = runCatching {
+      val source = response.errorBody()?.source() ?: return@runCatching null
+      source.request(Long.MAX_VALUE)
+      source.buffer.clone().readUtf8()
+    }.getOrNull()
+    return if (!errorBody.isNullOrBlank()) {
+      runCatching {
+        GitHubNetworkModule.moshi.adapter(GitHubErrorDto::class.java).fromJson(errorBody)?.message
+      }.getOrNull()
+    } else null
+  }
+
   private fun <T> extractApiError(
     response: Response<T>,
     fallback: String,
     hasAuth: Boolean = true,
   ): String {
     val code = response.code()
-    val errorBody = runCatching { response.errorBody()?.string() }.getOrNull()
-    val parsedMessage = if (!errorBody.isNullOrBlank()) {
-      runCatching {
-        GitHubNetworkModule.moshi.adapter(GitHubErrorDto::class.java).fromJson(errorBody)?.message
-      }.getOrNull()
-    } else null
-
+    val parsedMessage = peekErrorMessage(response)
     val detail = parsedMessage ?: fallback
     val rateRemaining = response.headers()["X-RateLimit-Remaining"]
     val lowerDetail = detail.lowercase()
@@ -707,6 +935,7 @@ class GitPushRepository(
       }
       404 -> "Resource atau repository tidak ditemukan (404): $detail"
       422 -> "Permintaan ditolak GitHub (422): $detail"
+      in 500..599 -> "Server GitHub sedang gangguan sementara ($code). Aplikasi otomatis mencoba ulang."
       else -> "$detail ($code)"
     }
   }

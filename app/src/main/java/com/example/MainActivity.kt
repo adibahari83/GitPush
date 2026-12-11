@@ -1,8 +1,11 @@
 package com.example
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -55,8 +58,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.local.RegisteredRepoEntity
@@ -146,6 +151,27 @@ fun GitPushApp(viewModel: GitPushViewModel = viewModel()) {
         viewModel.showSnackbar("Pemilih file sistem tidak tersedia. Gunakan tombol Buat File Teks / Kode.")
       }
     }
+  }
+
+  val context = LocalContext.current
+
+  val notificationPermissionLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestPermission(),
+    onResult = { viewModel.startUpload() },
+  )
+
+  fun launchUploadWithNotificationCheck() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val granted = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.POST_NOTIFICATIONS,
+      ) == PackageManager.PERMISSION_GRANTED
+      if (!granted) {
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        return
+      }
+    }
+    viewModel.startUpload()
   }
 
   fun launchFolderPicker() {
@@ -386,7 +412,7 @@ fun GitPushApp(viewModel: GitPushViewModel = viewModel()) {
               onRemoveStagedFile = viewModel::removeStagedFile,
               onClearStagedFiles = viewModel::clearStagedFiles,
               onShowMessage = viewModel::showSnackbar,
-              onStartUpload = viewModel::startUpload,
+              onStartUpload = ::launchUploadWithNotificationCheck,
             )
 
             AppTab.REPOS -> RepositoriesScreen(

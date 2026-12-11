@@ -39,4 +39,26 @@ interface GitPushDao {
 
   @Query("DELETE FROM upload_history")
   suspend fun clearHistory()
+
+  // Pending Upload Jobs & Checkpoints
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun insertPendingJob(job: PendingUploadJobEntity)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun insertPendingFiles(files: List<PendingUploadFileEntity>)
+
+  @Query("SELECT * FROM pending_upload_jobs WHERE jobId = :jobId LIMIT 1")
+  suspend fun getPendingJob(jobId: String): PendingUploadJobEntity?
+
+  @Query("SELECT * FROM pending_upload_files WHERE jobId = :jobId ORDER BY id ASC")
+  suspend fun getPendingFiles(jobId: String): List<PendingUploadFileEntity>
+
+  @Query("UPDATE pending_upload_files SET uploadedBlobSha = :blobSha WHERE id = :fileId")
+  suspend fun markPendingFileBlobUploaded(fileId: Long, blobSha: String)
+
+  @Query("DELETE FROM pending_upload_files WHERE jobId = :jobId")
+  suspend fun deletePendingFilesForJob(jobId: String)
+
+  @Query("DELETE FROM pending_upload_jobs WHERE jobId = :jobId")
+  suspend fun deletePendingJob(jobId: String)
 }

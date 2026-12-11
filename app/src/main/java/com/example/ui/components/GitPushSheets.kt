@@ -946,6 +946,18 @@ fun UploadProgressDialog(
                 )
               }
             }
+            Surface(
+              shape = RoundedCornerShape(8.dp),
+              color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Text(
+                text = "Unggahan anti-gagal aktif: tetap berjalan di latar belakang meski layar mati atau HP masuk mode hemat daya, dan otomatis lanjut jika jaringan atau server GitHub sibuk.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(10.dp),
+              )
+            }
           }
         }
 

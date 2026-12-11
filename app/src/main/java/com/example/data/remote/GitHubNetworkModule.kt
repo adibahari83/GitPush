@@ -36,9 +36,10 @@ object GitHubNetworkModule {
     OkHttpClient.Builder()
       .addInterceptor(headersInterceptor)
       .addInterceptor(loggingInterceptor)
-      .connectTimeout(25, TimeUnit.SECONDS)
-      .readTimeout(60, TimeUnit.SECONDS)
-      .writeTimeout(90, TimeUnit.SECONDS)
+      .connectTimeout(30, TimeUnit.SECONDS)
+      .readTimeout(90, TimeUnit.SECONDS)
+      .writeTimeout(120, TimeUnit.SECONDS)
+      .retryOnConnectionFailure(true)
       .build()
   }
 

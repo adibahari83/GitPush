@@ -4,6 +4,15 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.workDataOf
 import com.example.data.files.PathSanitizer
 import com.example.data.files.SafFileScanner
 import com.example.data.files.StagedFileItem
@@ -13,11 +22,10 @@ import com.example.data.local.UploadHistoryEntity
 import com.example.data.remote.GitHubContentItemDto
 import com.example.data.remote.GitHubRepoDto
 import com.example.data.repository.GitPushRepository
-import com.example.data.repository.UploadPhaseUpdate
 import com.example.data.repository.UploadResultSummary
 import com.example.data.security.GitHubUserProfile
 import com.example.data.security.SecureTokenStorage
-import kotlinx.coroutines.Job
+import com.example.data.worker.UploadWorker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -25,6 +33,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 enum class AppTab {
   UPLOAD,
@@ -102,7 +112,9 @@ private data class WorkspaceDraftState(
   val commitMessage: String = "",
   val stagedFiles: List<StagedFileItem> = emptyList(),
   val isScanningFiles: Boolean = false,
-  val uploadProgress: UploadProgressState = UploadProgressState.Idle,
+  val isPreparingUpload: Boolean = false,
+  val lastQueuedTotalFiles: Int = 0,
+  val dismissedWorkIds: Set<UUID> = emptySet(),
   val remoteReposState: RemoteReposUiState = RemoteReposUiState.Idle,
   val repoContentsState: RepoContentsUiState = RepoContentsUiState.Idle,
   val isVerifyingToken: Boolean = false,
@@ -113,6 +125,10 @@ private data class WorkspaceDraftState(
 )
 
 class GitPushViewModel(application: Application) : AndroidViewModel(application) {
+
+  private val workManager: WorkManager by lazy {
+    WorkManager.getInstance(application)
+  }
 
   private val repository: GitPushRepository by lazy {
     val db = AppDatabase.getInstance(application)
@@ -125,8 +141,8 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
   }
 
   private val draftState = MutableStateFlow(WorkspaceDraftState())
-  private var uploadJob: Job? = null
   private var lastAppliedRepoId: Long? = null
+  private var latestObservedWorkInfo: WorkInfo? = null
 
   private val persistedFlow = combine(
     repository.userProfileFlow,
@@ -141,8 +157,9 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
   val uiState: StateFlow<GitPushUiState> = combine(
     persistedFlow,
     repository.uploadHistoryFlow,
+    workManager.getWorkInfosForUniqueWorkFlow(UploadWorker.UNIQUE_WORK_NAME),
     draftState,
-  ) { persisted, history, draft ->
+  ) { persisted, history, workInfos, draft ->
     val activeRepo = persisted.repos.firstOrNull { it.id == persisted.selectedRepoId }
       ?: persisted.repos.firstOrNull()
 
@@ -152,6 +169,10 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
     } else {
       draft.selectedBranch
     }
+
+    val latestWork = workInfos.firstOrNull()
+    latestObservedWorkInfo = latestWork
+    val uploadProgress = resolveUploadProgress(latestWork, draft)
 
     GitPushUiState(
       currentTab = draft.currentTab,
@@ -167,7 +188,7 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
       stagedFiles = draft.stagedFiles,
       skipHiddenFiles = persisted.skipHidden,
       isScanningFiles = draft.isScanningFiles,
-      uploadProgress = draft.uploadProgress,
+      uploadProgress = uploadProgress,
       uploadHistory = history,
       remoteReposState = draft.remoteReposState,
       repoContentsState = draft.repoContentsState,
@@ -190,6 +211,87 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
     val selectedRepoId: Long?,
     val skipHidden: Boolean,
   )
+
+  private fun resolveUploadProgress(
+    workInfo: WorkInfo?,
+    draft: WorkspaceDraftState,
+  ): UploadProgressState {
+    if (draft.isPreparingUpload) {
+      return UploadProgressState.Running(
+        phaseLabel = "Menyimpan antrean unggahan anti-gagal...",
+        completedFiles = 0,
+        totalFiles = draft.lastQueuedTotalFiles,
+        currentFilePath = null,
+      )
+    }
+
+    if (workInfo == null) return UploadProgressState.Idle
+
+    return when (workInfo.state) {
+      WorkInfo.State.ENQUEUED,
+      WorkInfo.State.BLOCKED -> {
+        val label = if (workInfo.runAttemptCount > 0) {
+          "Menunggu koneksi atau server GitHub pulih untuk lanjut otomatis (Percobaan ke-${workInfo.runAttemptCount + 1})..."
+        } else {
+          "Menunggu koneksi & menyiapkan unggahan latar belakang..."
+        }
+        val progress = workInfo.progress
+        val total = progress.getInt(UploadWorker.KEY_TOTAL_FILES, draft.lastQueuedTotalFiles)
+        val completed = progress.getInt(UploadWorker.KEY_COMPLETED_FILES, 0)
+        UploadProgressState.Running(
+          phaseLabel = label,
+          completedFiles = completed,
+          totalFiles = total,
+          currentFilePath = progress.getString(UploadWorker.KEY_CURRENT_FILE),
+        )
+      }
+
+      WorkInfo.State.RUNNING -> {
+        val progress = workInfo.progress
+        val phaseLabel = progress.getString(UploadWorker.KEY_PHASE_LABEL)
+          ?: "Mengunggah ke GitHub di latar belakang..."
+        val completed = progress.getInt(UploadWorker.KEY_COMPLETED_FILES, 0)
+        val total = progress.getInt(UploadWorker.KEY_TOTAL_FILES, draft.lastQueuedTotalFiles)
+        val currentFile = progress.getString(UploadWorker.KEY_CURRENT_FILE)
+        UploadProgressState.Running(
+          phaseLabel = phaseLabel,
+          completedFiles = completed,
+          totalFiles = total,
+          currentFilePath = currentFile,
+        )
+      }
+
+      WorkInfo.State.SUCCEEDED -> {
+        if (workInfo.id in draft.dismissedWorkIds) {
+          UploadProgressState.Idle
+        } else {
+          val out = workInfo.outputData
+          UploadProgressState.Success(
+            UploadResultSummary(
+              commitSha = out.getString(UploadWorker.KEY_COMMIT_SHA).orEmpty(),
+              commitUrl = out.getString(UploadWorker.KEY_COMMIT_URL).orEmpty(),
+              fileCount = out.getInt(UploadWorker.KEY_FILE_COUNT, 0),
+              totalBytes = out.getLong(UploadWorker.KEY_TOTAL_BYTES, 0L),
+              branch = out.getString(UploadWorker.KEY_BRANCH).orEmpty(),
+              repoFullName = out.getString(UploadWorker.KEY_REPO_FULL_NAME).orEmpty(),
+            )
+          )
+        }
+      }
+
+      WorkInfo.State.FAILED -> {
+        if (workInfo.id in draft.dismissedWorkIds) {
+          UploadProgressState.Idle
+        } else {
+          val msg = workInfo.outputData.getString(UploadWorker.KEY_ERROR_MESSAGE)
+            ?: "Gagal mengunggah ke GitHub."
+          UploadProgressState.Error(msg)
+        }
+      }
+
+      WorkInfo.State.CANCELLED -> UploadProgressState.Idle
+    }
+  }
 
   fun switchTab(tab: AppTab) {
     draftState.update { it.copy(currentTab = tab) }
@@ -399,71 +501,54 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
       return
     }
 
-    uploadJob?.cancel()
-    uploadJob = viewModelScope.launch {
+    val queuedTotal = state.includedFileCount
+    viewModelScope.launch {
       draftState.update {
         it.copy(
-          uploadProgress = UploadProgressState.Running(
-            phaseLabel = "Mempersiapkan unggahan...",
-            completedFiles = 0,
-            totalFiles = state.includedFileCount,
-            currentFilePath = null,
-          )
+          isPreparingUpload = true,
+          lastQueuedTotalFiles = queuedTotal,
         )
       }
 
-      val result = repository.uploadStagedFiles(
+      val jobResult = repository.createPendingUploadJob(
         repo = repo,
         branch = state.selectedBranch,
         targetFolderPrefix = state.targetFolderPrefix,
         commitMessage = state.commitMessage,
         stagedFiles = state.stagedFiles,
-        onProgress = { update ->
-          draftState.update { current ->
-            when (update) {
-              is UploadPhaseUpdate.Preparing -> current.copy(
-                uploadProgress = UploadProgressState.Running(
-                  phaseLabel = update.message,
-                  completedFiles = 0,
-                  totalFiles = state.includedFileCount,
-                  currentFilePath = null,
-                )
-              )
-              is UploadPhaseUpdate.UploadingFile -> current.copy(
-                uploadProgress = UploadProgressState.Running(
-                  phaseLabel = "Mengunggah file (${update.completed}/${update.total})",
-                  completedFiles = update.completed,
-                  totalFiles = update.total,
-                  currentFilePath = update.currentFilePath,
-                )
-              )
-              is UploadPhaseUpdate.Finalizing -> current.copy(
-                uploadProgress = UploadProgressState.Running(
-                  phaseLabel = update.message,
-                  completedFiles = state.includedFileCount,
-                  totalFiles = state.includedFileCount,
-                  currentFilePath = null,
-                )
-              )
-            }
-          }
-        },
       )
 
-      result.onSuccess { summary ->
+      jobResult.onSuccess { jobId ->
+        val constraints = Constraints.Builder()
+          .setRequiredNetworkType(NetworkType.CONNECTED)
+          .build()
+
+        val request = OneTimeWorkRequestBuilder<UploadWorker>()
+          .setInputData(workDataOf(UploadWorker.KEY_JOB_ID to jobId))
+          .setConstraints(constraints)
+          .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
+          .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+          .build()
+
+        workManager.enqueueUniqueWork(
+          UploadWorker.UNIQUE_WORK_NAME,
+          ExistingWorkPolicy.REPLACE,
+          request,
+        )
+
         draftState.update {
           it.copy(
-            uploadProgress = UploadProgressState.Success(summary),
+            isPreparingUpload = false,
             stagedFiles = emptyList(),
             commitMessage = "",
+            dismissedWorkIds = it.dismissedWorkIds - request.id,
           )
         }
       }.onFailure { err ->
         draftState.update {
           it.copy(
-            uploadProgress = UploadProgressState.Error(
-              err.message ?: "Gagal mengunggah ke GitHub."
-            )
+            isPreparingUpload = false,
+            snackbarMessage = err.message ?: "Gagal menyiapkan antrean unggah.",
           )
         }
       }
@@ -471,18 +556,23 @@ class GitPushViewModel(application: Application) : AndroidViewModel(application)
   }
 
   fun cancelUpload() {
-    uploadJob?.cancel()
-    uploadJob = null
+    workManager.cancelUniqueWork(UploadWorker.UNIQUE_WORK_NAME)
     draftState.update {
       it.copy(
-        uploadProgress = UploadProgressState.Idle,
+        isPreparingUpload = false,
         snackbarMessage = "Proses unggah dibatalkan.",
       )
     }
   }
 
   fun dismissUploadProgress() {
-    draftState.update { it.copy(uploadProgress = UploadProgressState.Idle) }
+    val workId = latestObservedWorkInfo?.id
+    draftState.update {
+      it.copy(
+        dismissedWorkIds = if (workId != null) it.dismissedWorkIds + workId else it.dismissedWorkIds
+      )
+    }
+    workManager.pruneWork()
   }
 
   fun verifyAndSaveToken(token: String, onSuccess: () -> Unit) {

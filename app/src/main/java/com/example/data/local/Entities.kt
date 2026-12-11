@@ -42,3 +42,33 @@ data class UploadHistoryEntity(
   val errorMessage: String? = null,
   val timestamp: Long = System.currentTimeMillis(),
 )
+
+@Entity(tableName = "pending_upload_jobs")
+data class PendingUploadJobEntity(
+  @PrimaryKey val jobId: String,
+  val repoId: Long,
+  val repoFullName: String,
+  val owner: String,
+  val repoName: String,
+  val branch: String,
+  val targetFolder: String,
+  val commitMessage: String,
+  val totalFiles: Int,
+  val totalBytes: Long,
+  val createdAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+  tableName = "pending_upload_files",
+  indices = [Index(value = ["jobId"])]
+)
+data class PendingUploadFileEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val jobId: String,
+  val targetPath: String,
+  val displayName: String,
+  val uriString: String,
+  val inlineContent: String? = null,
+  val sizeBytes: Long,
+  val uploadedBlobSha: String? = null,
+)
